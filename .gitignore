@@ -22,3 +22,6 @@ docs/images/dsh-adapter-logo-v*.png
 # Packed tarballs from local releases
 /dist/
 *.tgz
+
+__pycache__/
+*.pyc
