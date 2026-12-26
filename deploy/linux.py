@@ -14,7 +14,7 @@ def check(cond, msg):
         raise SystemExit(msg)
 
 def run(*args):
-    subprocess.run(args, check=True, cwd=root)
+    subprocess.run(args, check=True, cwd=home if opts.get('check') else root)
 
 def write(path, data):
     tmp = path.with_name(path.name+'.new-'+str(os.getpid()))
@@ -38,11 +38,13 @@ check(Path(project).is_dir(), 'Missing remote project')
 binding = cfg/'notify.json'
 if binding.exists():
     v = json.loads(binding.read_bytes())
+    check(opts['registered'],'S1 binding exists without corresponding Hub registration')
     check(v.get('receiver_id') == 's1' and v.get('receiver_token') and v.get('hub_url',url)==url, 'Existing S1 binding differs')
 elif opts['registered']:
     raise SystemExit('Restore existing S1 binding first; refusing to rotate')
 subprocess.run(['systemctl','--user','show-environment'],stdout=subprocess.DEVNULL,check=True)
-run(node,'--check','lib/mapped-server.mjs')
+if not opts.get('check'):
+    run(node,'--check','lib/mapped-server.mjs')
 run(codex,'--version')
 maps = {}
 for name, value in [('workspace-map.json',opts['mirror']),('workspace-profiles.json',opts['profile'])]:
@@ -59,6 +61,7 @@ request = urllib.request.Request(url+'/_dsh/dsh-adapter/ping',headers={'x-dsh-ad
 with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=6) as response:
     check(json.load(response).get('notify_queue') is True,'Bridge lacks notify_queue')
 cfg.mkdir(parents=True,exist_ok=True,mode=0o700)
+cfg.chmod(0o700)
 backup = root.parent.parent/'backups'/root.name
 backup.mkdir(parents=True,exist_ok=False)
 for p in [home/'.codex/config.toml',home/'.config/systemd/user'/unit,cfg/'hub-token',binding,*maps]:

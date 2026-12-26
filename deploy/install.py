@@ -161,17 +161,18 @@ def main():
         (installed/x).exists() and digest(installed/x)==digest(root/x) for x in ['lib/server.mjs','src/hub/index.mjs','src/notify/queue.mjs','lib/client.js']))
     running=bool(ps("Get-Process 'DeepSeek Harness' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id"))
     print('Plugin installation required:',upgrade,'Desktop running:',running)
-    check(registered('s1') == (remote("if test -f .config/dsh-adapter/notify.json; then echo yes; else echo no; fi")=='yes'),'Restore matching S1 receiver binding before deploying')
+    preflight="import json,sys;sys.stdin=__import__('io').StringIO("+repr(json.dumps(dict(options,check=True)))+");__file__='deploy/linux.py'\n"
+    code=(root/'deploy/linux.py').read_text('utf8')
+    print(remote('python3 -',(preflight+code).encode()))
     if o.check:
-        preflight="import json,sys;sys.stdin=__import__('io').StringIO("+repr(json.dumps(dict(options,check=True)))+");__file__='deploy/linux.py'\n"
-        code=(root/'deploy/linux.py').read_text('utf8').replace("run(node,'--check','lib/mapped-server.mjs')","").replace('cwd=root','cwd=home')
-        print(remote('python3 -',(preflight+code).encode()))
         print('Local preflight passed. No deployment or receipt test performed.')
         return
     check(not upgrade or not running,'Finish active tasks and exit DSH normally before installing')
     if (cfg/'config.json').exists():
         check(json.loads((cfg/'config.json').read_bytes()).get('codex_wake_strategy','quiet')=='quiet','Set default quiet first')
     private(backup)
+    if mcp.exists():
+        call('icacls.exe',str(mcp),'/save',str(backup/'config.acl'))
     private(state)
     print('Backup:',backup,flush=True)
     for f in [mcp,desktop/'package.json',desktop/'pnpm-lock.yaml',desktop/'cordis.patch.yml',desktop/'cordis.yml']:
@@ -219,14 +220,17 @@ def main():
         bindingFile=str(binding),hubConfigFile=str(cfg/'config.json'),hubTokenFile=str(cfg/'hub-token'),
         stateDir=str(state),journalDir=str(state/'journal'),leaseSeconds=180,renewEveryMs=30000,pollMs=3000,
         readbackTimeoutMs=90000,readbackPollMs=1500,preflightPython=sys.executable,preflightPythonSha256=digest(Path(sys.executable)))
-    check((mcp.read_bytes() if mcp.exists() else b'')==prior,'Codex settings changed; review before retrying')
+    current=mcp.read_bytes() if mcp.exists() else b''
+    if current!=prior:
+        check(configure(current,sys.executable,release,state)==new,'Unrelated Codex settings changed')
+        prior=current
     write(state/'notify-enabled.json',{'enabled':False})
     write(state/'config.json',config)
     task('DSH Windows Queue Receiver',node,[release/'receiver/service.mjs',state/'config.json'])
     check((mcp.read_bytes() if mcp.exists() else b'')==prior,'Concurrent MCP edit')
-    if mcp.exists():
-        mcp.write_bytes(new)  # preserve the existing ACL
-    else:write(mcp,new)
+    write(mcp,new)
+    if (backup/'config.acl').exists():
+        call('icacls.exe',str(mcp.parent),'/restore',str(backup/'config.acl'))
     write(state/'notify-enabled.json',{'enabled':True})
     print('Installed. Refresh Codex MCP connections. Verify both chats as described in docs/dual-deploy.md.')
 
