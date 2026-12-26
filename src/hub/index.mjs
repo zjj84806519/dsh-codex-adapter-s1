@@ -1,3 +1,75 @@
+import {
+  ackNotification, claimNotifications, confirmLostRoutes, enqueueTerminal,
+  expireNotifications, failNotification, listReceivers, notificationStats,
+  clearUnverified, isUnverified, markUnverified, pruneExpired, readRecord, readRoute,
+  renewLost, renewNotifications, writeRoute,
+} from '../notify/queue.mjs';
+import { isSafeId, receiptText } from '../notify/protocol.mjs';
+import { CODEX_CHAT_ID } from '../codex-chat-id.mjs';
+const normalizeChatThreadId = value => typeof value === 'string' && CODEX_CHAT_ID.test(value) ? value.toLowerCase() : undefined;
+export function normalizeNotifySpec(notify, { topLevelChatId } = {}) {
+  if (notify === undefined || notify === null) return undefined;
+  if (typeof notify !== 'object' || Array.isArray(notify)) {
+    throw new Error('notify must be an object: {dispatch_id, receiver_id, codex_thread_id}');
+  }
+  const dispatchId = typeof notify.dispatch_id === 'string' ? notify.dispatch_id.trim() : '';
+  const receiverId = typeof notify.receiver_id === 'string' ? notify.receiver_id.trim() : '';
+  if (!isSafeId(dispatchId)) throw new Error('notify.dispatch_id must match [A-Za-z0-9._:-]{1,160}');
+  if (!isSafeId(receiverId)) throw new Error('notify.receiver_id must match [A-Za-z0-9._:-]{1,160}');
+
+  // ---- resolve the DELIVERY TARGET -------------------------------------
+  // A notify dispatch must know which Codex chat to report to. The adapter sends
+  // it as `notify.codex_thread_id`; an older adapter omits it, in which case the
+  // job's top-level `codex_thread_id` is accepted as a compatibility fallback.
+  // The top-level field itself keeps controlling the SHARED DSH SESSION only —
+  // the two are resolved independently so `independent_session` can still report
+  // back to the chat it came from.
+  const explicitRaw = notify.codex_thread_id;
+  // ONLY an absent key means "not specified". Any PRESENT value - including
+  // null, '' or a non-string - is an explicit statement of intent and must be a
+  // valid UUID. Silently treating null as absent would let a caller that meant
+  // to target a chat fall back to a different one.
+  const explicitProvided = Object.prototype.hasOwnProperty.call(notify, 'codex_thread_id');
+  let explicit;
+  if (explicitProvided) {
+    const trimmed = typeof explicitRaw === 'string' ? explicitRaw.trim() : undefined;
+    if (trimmed === undefined || trimmed === '' || normalizeChatThreadId(trimmed) === undefined) {
+      throw new Error('notify.codex_thread_id must be a UUID when provided');
+    }
+    explicit = trimmed;
+  }
+  // The TOP-LEVEL id is the shared-session chat. When the caller supplies one it
+  // must be a valid UUID: an invalid value must never be silently ignored, since
+  // that would let a dispatch proceed on a different chat than the caller named.
+  let topLevel;
+  if (topLevelChatId !== undefined && topLevelChatId !== null) {
+    const raw = typeof topLevelChatId === 'string' ? topLevelChatId.trim() : undefined;
+    if (raw === undefined || normalizeChatThreadId(raw) === undefined) {
+      throw new Error('codex_thread_id must be a UUID when provided');
+    }
+    topLevel = normalizeChatThreadId(raw);
+  }
+  const wanted = normalizeChatThreadId(explicit);
+
+  if (wanted !== undefined && topLevel !== undefined && wanted !== topLevel) {
+    // Two different chats: we cannot know which one the user is watching. Refuse
+    // rather than guess, because a wrong target silently misdelivers a receipt.
+    throw new Error(
+      `notify.codex_thread_id (${wanted}) conflicts with codex_thread_id (${topLevel}); `
+      + 'they must name the same chat, or omit the top-level field',
+    );
+  }
+  const codexThreadId = wanted ?? topLevel;
+  if (codexThreadId === undefined) {
+    // No target at all: the receipt would be undeliverable. Refuse BEFORE any
+    // route or task exists, so nothing runs that can never be reported on.
+    throw new Error(
+      'notify requires a delivery target: pass notify.codex_thread_id '
+      + '(or codex_thread_id for an older adapter)',
+    );
+  }
+  return { dispatchId, receiverId, codexThreadId };
+}
 // DSH host plugin: workers-hub.
 // Runs DeepSeek workers as first-class in-host agent sessions (visible in the
 // Web UI session list), exposes a loopback jobs API for the CC/Codex MCP shim,
@@ -219,6 +291,8 @@ export function applyHubTierPolicy({ tier, provider, model, preset, tierPolicy }
 export class WorkerRegistry {
   constructor(ctx, shard = createShardWriter('hub')) {
     this.ctx = ctx;
+    this.notifyRoutes = new Map();
+    this.pendingNotify = new Map();
     this.jobs = new Map();
     this.sessionJobs = new Map();
     this.nextId = 1;
@@ -392,7 +466,98 @@ export class WorkerRegistry {
     return v;
   }
 
+  attachNotifyRoute({ dispatchId, receiverId, codexThreadId, jobId, cwd, source, external = false }) {
+    if (!isSafeId(dispatchId)) throw new Error('dispatchId must match [A-Za-z0-9._:-]{1,160}');
+    if (!isSafeId(receiverId)) throw new Error('receiverId must match [A-Za-z0-9._:-]{1,160}');
+    const existing = readRoute(dispatchId);
+    if (existing !== undefined) {
+      const conflict = (detail) => {
+        const error = new Error(`notify dispatch ${dispatchId} already exists: ${detail}`);
+        error.code = 'E_NOTIFY_CONFLICT';
+        error.status = 409;
+        return error;
+      };
+      if (external) {
+        // An external caller can never adopt somebody else's route.
+        throw conflict('a dispatch with this id is already reserved');
+      }
+      // Internal: only a *completion*, never a redirection.
+      if (existing.receiverId !== receiverId) throw conflict('a different receiver is bound');
+      if (codexThreadId !== undefined && existing.codexThreadId !== undefined
+        && codexThreadId !== existing.codexThreadId) {
+        throw conflict('a different chat target is bound');
+      }
+      if (jobId !== undefined && existing.jobId !== undefined && existing.jobId !== jobId) {
+        throw conflict('a different job id is bound');
+      }
+    }
+    let route;
+    if (existing === undefined) {
+      route = writeRoute({ dispatchId, receiverId, codexThreadId, jobId, cwd, source });
+    } else {
+      // Fill in what is missing; never overwrite what is already there.
+      route = writeRoute({
+        ...existing,
+        ...(jobId === undefined ? {} : { jobId }),
+        ...(existing.codexThreadId === undefined && codexThreadId !== undefined
+          ? { codexThreadId }
+          : {}),
+      });
+    }
+    if (route.jobId === undefined) {
+      // Remember WHICH reservations this process owns and why, so a failure
+      // receipt can only ever be produced for a dispatch we actually created.
+      this.pendingNotify.set(dispatchId, external ? { ...route, externalReserved: true } : route);
+    } else {
+      this.pendingNotify.delete(dispatchId);
+      this.notifyRoutes.set(route.jobId, route);
+    }
+    return route;
+  }
+  notifyRouteFor(jobOrId) {
+    const id = typeof jobOrId === 'string' ? jobOrId : jobOrId?.id;
+    if (id === undefined) return undefined;
+    return this.notifyRoutes.get(id) ?? (jobOrId?.notifyDispatchId === undefined
+      ? undefined
+      : this.pendingNotify.get(jobOrId.notifyDispatchId));
+  }
+
+  /**
+   * Queue the terminal receipt for one job, exactly once.
+   *
+   * `cause` names a terminal reason the status alone cannot express (timeout,
+   * a start that never produced a runtime, a restart). The record is written
+   * even while the runtime is still disposing: `cleaning` travels with it so
+   * the receipt can say the workspace may still be held, rather than delaying
+   * the one fact the user needs (the task is over).
+   */
+  recordNotifyOutcome(job, cause) {
+    const route = this.notifyRouteFor(job);
+    if (route === undefined) return undefined;
+    const view = typeof job.view === 'object' && job.view !== null
+      ? job.view
+      : { ...this.view(job, true), id: job.id, status: job.status, endedAt: job.endedAt, disposing: job.disposing };
+    try {
+      const { record, created } = enqueueTerminal({ ...view, id: job.id }, route, { cause });
+      if (created) {
+        this.ctx?.logger?.info?.(`dsh-adapter: queued task-end receipt for ${job.id} -> ${route.receiverId}`);
+      }
+      // The job keeps owing nothing once the record exists; the queue owns it.
+      this.notifyRoutes.delete(job.id);
+      job.notifyRecorded = true;
+      return record;
+    } catch (err) {
+      // A receipt that cannot be persisted must not be forgotten silently, and
+      // must not crash the settle path either: log it and keep the route so the
+      // publish loop retries on the next state change.
+      this.ctx?.logger?.warn?.(`dsh-adapter: could not queue task-end receipt for ${job.id}: ${err?.message ?? err}`);
+      return undefined;
+    }
+  }
   publish() {
+    for (const job of this.jobs.values()) {
+      if (job.endedAt && HISTORY_TERMINAL.has(job.status) && this.notifyRoutes.has(job.id)) this.recordNotifyOutcome(job);
+    }
     const jobs = [...this.jobs.values()];
     this.shard.publish(jobs.map((j) => this.view(j)));
     // Persist each terminal job exactly once; the live board forgets on restart.
@@ -555,7 +720,10 @@ export class WorkerRegistry {
     return { binding: bound, effort };
   }
 
-  async spawn({ task, tier = 'flash', effort = 'high', cwd, source = 'api', provider, model, preset, timeout_seconds, lease_seconds, allow_concurrent_cwd: allowConcurrentCwd = false, budget, idempotency_key: idempotencyKey, role: roleRaw, worktree }) {
+  async spawn({ notify, codex_thread_id, task, tier = 'flash', effort = 'high', cwd, source = 'api', provider, model, preset, timeout_seconds, lease_seconds, allow_concurrent_cwd: allowConcurrentCwd = false, budget, idempotency_key: idempotencyKey, role: roleRaw, worktree }) {
+    const route = normalizeNotifySpec(notify, { topLevelChatId: codex_thread_id });
+    if (route && idempotencyKey !== undefined) throw new Error('notify cannot be combined with idempotency_key');
+
     if (typeof task !== 'string' || task.trim() === '') {
       throw new Error('task must be a non-empty string');
     }
@@ -664,22 +832,30 @@ export class WorkerRegistry {
       ...(lease_seconds === undefined ? {} : { lease: { seconds: lease_seconds, expiresAt: Date.now() + lease_seconds * 1000 } }),
     };
     const selection = { provider: resolvedProvider, model: resolvedModel, reasoningEffort: dispatchEffort };
-    const presets = this.ctx.get('agentPresets');
     const cfg = this.getConfig?.() ?? {};
-    const wanted = preset ?? (tier === 'flash' ? cfg.preset_flash : cfg.preset_pro);
-    const presetId = presets === undefined
-      ? undefined
-      : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
-    // Authoritative same-workspace check. Nothing may be awaited between this
-    // test and the registration on the next lines: the earlier check sits
-    // before `loader.await()` and `presets.resolve()`, so two concurrent
-    // spawns for one cwd both passed it and both wrote the workspace — exactly
-    // the corruption the guardrail exists to prevent.
+    let presets, presetId, presetFailure;
+    try {
+      presets = this.ctx.get('agentPresets');
+      const wanted = preset ?? (tier === 'flash' ? cfg.preset_flash : cfg.preset_pro);
+      presetId = presets === undefined ? undefined : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
+    } catch (err) {
+      if (!route) throw err;
+      presetFailure = err?.message ?? String(err);
+    }
+    // Recheck exclusivity after asynchronous preset resolution.
     if (!allowConcurrentCwd) {
       const holder = [...this.jobs.values()].find((j) => j.status === 'running' && j.cwd === cwdPath);
       if (holder) throw new Error(`workspace ${cwdPath} is already held by running job ${holder.id}`);
     }
+    // No await between reservation and publishing this job.
+    if (route) this.attachNotifyRoute({ ...route, jobId: id, cwd: cwdPath, source, external: true });
     this.jobs.set(id, job);
+    if (presetFailure !== undefined) {
+      Object.assign(job, { status: 'failed', endedAt: new Date().toISOString(), error: presetFailure, stopReason: 'preset resolution failed' });
+      delete job.lease;
+      this.publish();
+      return job;
+    }
     this.sessionJobs.set(sessionId, job);
     if (idempotencyKey !== undefined) {
       this.idempotency.set(idempotencyKey, id);
@@ -1794,6 +1970,33 @@ export async function apply(ctx) {
   } catch {}
   const disposers = [];
 
+  // Restart recovery runs BEFORE any new dispatch can appear: a route that has
+  // no terminal record and no live job in this fresh process belongs to a task
+  // that died with the previous hub process. It is confirmed lost (never
+  // re-run) and its chat gets a receipt saying so.
+  try {
+    const lost = confirmLostRoutes({ liveJobIds: new Set(hub.jobs.keys()) });
+    if (lost.length > 0) {
+      ctx.logger?.warn?.(`dsh-adapter: confirmed ${lost.length} task(s) lost across a hub restart: ${lost.join(', ')}`);
+    }
+  } catch (err) {
+    ctx.logger?.warn?.(`dsh-adapter: task-end notification recovery failed: ${err?.message ?? err}`);
+  }
+  // Retention and pruning are housekeeping, not delivery: a receipt nobody
+  // acknowledged within 7 days is expired (and kept, with its failure log, so
+  // the loss stays visible) instead of being dropped on the floor.
+  const notifySweep = setInterval(() => {
+    try {
+      expireNotifications();
+      pruneExpired();
+    } catch (err) {
+      ctx.logger?.warn?.(`dsh-adapter: task-end notification sweep failed: ${err?.message ?? err}`);
+    }
+  }, 60 * 60 * 1000);
+  notifySweep.unref?.();
+  disposers.push(() => clearInterval(notifySweep));
+
+
   // Multimodal bridge: register describe_image / generate_image for the DS
   // model. Config is read per call so settings-page edits apply live.
   try {
@@ -1885,7 +2088,7 @@ export async function apply(ctx) {
       handler: (req, res) => {
         const rejection = requestRejectionFor(ctx, req);
         if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: rejection === 401 ? 'authentication required' : 'forbidden' });
-        return sendJson(res, 200, { ok: true, service: 'dsh-adapter-hub' });
+        return sendJson(res, 200, { ok: true, service: 'dsh-adapter-hub', notify_queue: true });
       },
     }));
 
@@ -1963,6 +2166,193 @@ export async function apply(ctx) {
       },
     }));
 
+    const receiverAuth = async (req, res, receiverId) => {
+      const token = typeof req.headers['x-dsh-notify-token'] === 'string' ? req.headers['x-dsh-notify-token'] : '';
+      const { verifyReceiverToken } = await import('../notify/queue.mjs');
+      if (typeof receiverId !== 'string' || receiverId === '' || !verifyReceiverToken(receiverId, token)) {
+        // 403, not 401: the hub token was fine, this receiver's credential was
+        // not. The receiver id is never echoed back in the error.
+        sendJson(res, 403, { ok: false, error: 'receiver authentication failed' });
+        return false;
+      }
+      return true;
+    };
+
+    disposers.push(webServer.register({
+      kind: 'prefix', path: `${ROUTE_BASE}/notify`,
+      auth: routeAuth,
+      handler: async (req, res) => {
+        const rejection = requestRejectionFor(ctx, req);
+        if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: 'hub authorization required' });
+        try {
+          const url = new URL(req.url, 'http://localhost');
+          const suffix = url.pathname.slice(`${ROUTE_BASE}/notify`.length);
+          if (suffix !== '' && !suffix.startsWith('/')) return sendJson(res, 404, { ok: false, error: 'not found' });
+          const parts = suffix.split('/').filter(Boolean);
+          // POST /notify/receivers — register or rotate one receiver (hub token
+          // only: this is an administrative action of the host installation).
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'receivers') {
+            const body = await readBody(req);
+            const { registerReceiver } = await import('../notify/queue.mjs');
+            const result = registerReceiver({
+              id: body?.id, label: body?.label, token: body?.token, host: body?.host,
+            });
+            return sendJson(res, 200, { ok: true, receiver: result.receiver, token: result.token });
+          }
+          if (req.method === 'GET' && parts.length === 1 && parts[0] === 'receivers') {
+            return sendJson(res, 200, { ok: true, receivers: listReceivers() });
+          }
+          // GET /notify/stats — queue depth, oldest pending, failure counts.
+          if (req.method === 'GET' && parts.length === 1 && parts[0] === 'stats') {
+            return sendJson(res, 200, { ok: true, stats: notificationStats() });
+          }
+          // GET /notify/records/:jobId — one record, for the panel and doctor.
+          if (req.method === 'GET' && parts.length === 2 && parts[0] === 'records') {
+            const { readRecord } = await import('../notify/queue.mjs');
+            const record = readRecord(parts[1]);
+            if (!record) return sendJson(res, 404, { ok: false, error: 'no such notification' });
+            return sendJson(res, 200, { ok: true, record });
+          }
+          // POST /notify/claim {receiver_id, owner, limit, lease_seconds}
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'claim') {
+            const body = await readBody(req);
+            if (!(await receiverAuth(req, res, body?.receiver_id))) return undefined;
+            const claimed = claimNotifications(body.receiver_id, {
+              owner: body?.owner,
+              limit: body?.limit,
+              leaseMs: Number(body?.lease_seconds) > 0 ? Number(body.lease_seconds) * 1000 : undefined,
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              // The receipt text is rendered here so both the daemon and any
+              // other receiver deliver byte-identical text.
+              // `unverified` tells the receiver this record's previous submit
+              // may already be in the chat: it must verify before writing.
+              notifications: claimed.map((record) => ({
+                record,
+                text: receiptText(record),
+                unverified: isUnverified(record) ? record.submittedUnverified : null,
+              })),
+            });
+          }
+          // POST /notify/renew {receiver_id, owner, job_ids:[]}
+          //
+          // A heartbeat is a QUESTION ("do I still hold these?"), not a no-op:
+          // the response lists what was renewed and, separately, what was lost.
+          // A job whose lease lapsed (or passed to another attempt) cannot be
+          // revived, and the caller must stop working on it.
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'renew') {
+            const body = await readBody(req);
+            if (!(await receiverAuth(req, res, body?.receiver_id))) return undefined;
+            const requested = Array.isArray(body?.job_ids) ? body.job_ids : [];
+            try {
+              const renewed = renewNotifications(body.receiver_id, requested, {
+                owner: body?.owner,
+                leaseMs: Number(body?.lease_seconds) > 0 ? Number(body.lease_seconds) * 1000 : undefined,
+              });
+              const lost = renewLost(body.receiver_id, requested, { owner: body?.owner });
+              return sendJson(res, 200, { ok: true, renewed, lost });
+            } catch (err) {
+              return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+            }
+          }
+          // POST /notify/ack {receiver_id, owner, job_id, receipt}
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'ack') {
+            const body = await readBody(req);
+            if (!(await receiverAuth(req, res, body?.receiver_id))) return undefined;
+            try {
+              const record = ackNotification(body.receiver_id, body?.job_id, {
+                owner: body?.owner,
+                receipt: body?.receipt,
+              });
+              return sendJson(res, 200, { ok: true, record });
+            } catch (err) {
+              if (err?.code === 'ENOENT') return sendJson(res, 404, { ok: false, error: 'no such notification' });
+              // 409 = "you are not (or no longer) the lease holder". A duplicate
+              // ACK for an already-delivered receipt never reaches here: the
+              // queue returns the record first, so it stays an idempotent 200.
+              if (err?.code === 'ESTALE' || err?.code === 'ELEASED') {
+                return sendJson(res, 409, { ok: false, error: err.message, code: 'estale' });
+              }
+              return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+            }
+          }
+          // POST /notify/fail {receiver_id, owner, job_id, error}
+          //
+          // Fenced like ack: a late failure report from a superseded attempt
+          // must NOT release the lease a NEW attempt is holding, or two
+          // receivers would work the same receipt at once.
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'fail') {
+            const body = await readBody(req);
+            if (!(await receiverAuth(req, res, body?.receiver_id))) return undefined;
+            try {
+              const record = failNotification(body.receiver_id, body?.job_id, body?.error, {
+                owner: body?.owner,
+                ...(Number(body?.retry_after_seconds) >= 0
+                  ? { retryDelayMs: Number(body.retry_after_seconds) * 1000 }
+                  : {}),
+              });
+              if (!record) return sendJson(res, 404, { ok: false, error: 'no such notification for this receiver' });
+              return sendJson(res, 200, { ok: true, record });
+            } catch (err) {
+              if (err?.code === 'ESTALE' || err?.code === 'ELEASED') {
+                return sendJson(res, 409, { ok: false, error: err.message, code: 'estale' });
+              }
+              return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+            }
+          }
+          // POST /notify/clear-unverified {receiver_id, owner, job_id}
+          //
+          // Releases the doubt ONLY when the app-server provably rejected the
+          // request (no turn was ever accepted). Lease-fenced: a stale holder
+          // must not be able to invite a resubmit.
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'clear-unverified') {
+            const body = await readBody(req);
+            if (!(await receiverAuth(req, res, body?.receiver_id))) return undefined;
+            try {
+              const record = clearUnverified(body.receiver_id, body?.job_id, { owner: body?.owner });
+              if (!record) return sendJson(res, 404, { ok: false, error: 'no such notification for this receiver' });
+              return sendJson(res, 200, { ok: true, record });
+            } catch (err) {
+              if (err?.code === 'ESTALE' || err?.code === 'ELEASED') {
+                return sendJson(res, 409, { ok: false, error: err.message, code: 'estale' });
+              }
+              return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+            }
+          }
+          // POST /notify/unverified {receiver_id, owner, job_id, detail}
+          // Records durably that a turn MAY have been submitted. Only the
+          // current lease holder may say so, and only an ACK clears it.
+          if (req.method === 'POST' && parts.length === 1 && parts[0] === 'unverified') {
+            const body = await readBody(req);
+            if (!(await receiverAuth(req, res, body?.receiver_id))) return undefined;
+            try {
+              const record = markUnverified(body.receiver_id, body?.job_id, body?.detail, { owner: body?.owner });
+              if (!record) return sendJson(res, 404, { ok: false, error: 'no such notification for this receiver' });
+              // `server_now_ms` is sampled on THIS hub's clock AFTER the marker is
+              // persisted, so the receiver can derive "how much lease is left"
+              // without ever comparing its own wall clock with the hub's. The
+              // read-back is deliberate: the timestamp must describe the state
+              // that actually reached disk, not the state before the write.
+              const persisted = readRecord(body?.job_id) ?? record;
+              return sendJson(res, 200, {
+                ok: true,
+                record: persisted,
+                server_now_ms: Date.now(),
+              });
+            } catch (err) {
+              if (err?.code === 'ESTALE' || err?.code === 'ELEASED') {
+                return sendJson(res, 409, { ok: false, error: err.message, code: 'estale' });
+              }
+              return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+            }
+          }
+          return sendJson(res, 404, { ok: false, error: 'unknown notify endpoint' });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+        }
+      },
+    }));
     disposers.push(webServer.register({
       kind: 'prefix', path: `${ROUTE_BASE}/jobs`,
       // Browser-marked requests resolve to auth:'required' (routeAuth), so the
@@ -2002,7 +2392,7 @@ export async function apply(ctx) {
           if (req.method === 'POST' && parts.length === 0) {
             const payload = await readBody(req);
             const job = await hub.spawn(payload);
-            return sendJson(res, 200, { ok: true, job: hub.view(job) });
+            return sendJson(res, 200, { ok: true, job: hub.view(job, job.status === 'failed') });
           }
           if (req.method === 'GET' && parts.length === 2 && parts[1] === 'events') {
             const after = Math.max(0, Number(url.searchParams.get('after')) || 0);
@@ -2121,7 +2511,7 @@ export async function apply(ctx) {
           }
           return sendJson(res, 404, { ok: false, error: 'unknown jobs endpoint' });
         } catch (err) {
-          return sendJson(res, 400, { ok: false, error: err?.message ?? String(err) });
+          return sendJson(res, err?.status === 409 ? 409 : 400, { ok: false, error: err?.message ?? String(err) });
         }
       },
     }));

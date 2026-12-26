@@ -1,3 +1,6 @@
+> **S1 fork · v0.2.38** · [部署与回滚 / Deployment](docs/s1-notify.md) · [Upstream](https://github.com/zx-yk/dsh-codex-adapter)
+> Use this checkout or its tarball for quiet / auto_finish / notify. The upstream npm package does not include this extension.
+
 <p align="center">
   <img src="./docs/images/dsh-adapter-logo.png" alt="DSH Adapter" width="120" />
 </p>

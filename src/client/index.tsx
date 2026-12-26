@@ -1442,6 +1442,16 @@ function WorkersPanel({ ctx }: { ctx: any }) {
           <label style={S.field}><span style={S.fieldLabel}>{copy.mode}</span>
             <CustomSelect value={config.mode} onChange={(v) => field('mode', v)}
               options={(['hub', 'auto', 'standalone'] as const).map((m) => ({ value: m, label: copy.modeDesc[m] }))} /></label>
+          <label style={S.field}><span style={S.fieldLabel}>Codex wake</span>
+            <CustomSelect value={config.codex_wake_strategy ?? 'quiet'} onChange={(v) => field('codex_wake_strategy', v)}
+              options={['quiet', 'auto_finish', 'notify'].map(value => ({ value, label: value }))} /></label>
+          <label style={S.field}><span style={S.fieldLabel}>Auto-finish (30–120 s)</span>
+            <input style={S.input} type="number" min={30} max={120} key={config.codex_wake_interval_seconds}
+              defaultValue={config.codex_wake_interval_seconds ?? 120}
+              onBlur={e => {
+                if (e.target.value && e.target.validity.valid) void applyPatch({ codex_wake_interval_seconds: Number(e.target.value) });
+                else e.target.value = String(config.codex_wake_interval_seconds ?? 120);
+              }} /></label>
           <label style={S.field}><span style={S.fieldLabel}>{copy.timeout}</span>
             <input style={{ ...S.input, width: '100%', boxSizing: 'border-box' as const }} type="number" min={60} max={7200} value={timeoutDraft ?? config.default_timeout_seconds}
               onChange={(e) => setTimeoutDraft(e.target.value)}

@@ -58,3 +58,5 @@ Bad: "fix the auth bug". Good: "In /abs/path/repo/src/auth.ts the token refresh 
 | `dsh_worker_result` | Fetch a job's final result, optionally waiting wait_seconds. |
 | `dsh_worker_cancel` | Terminate a running job and release its cwd lock. |
 | `dsh_worker_config` | Read/set session defaults (default_tier, default_effort, mode, default_timeout_seconds, tier_policy, escalate_on_failure) and list worker_profiles. |
+
+For background dsh_spawn_worker calls follow the returned wake.strategy. Report the job ID immediately for quiet or notify. For notify, the S1 receiver delivers the receipt, so do not poll. For auto_finish call dsh_worker_result with the same job_id, wait_seconds=wake.interval_seconds and wake_deadline_ms=wake.deadline_ms. Repeat only on wake_wait.action=checkpoint. On manual or cancellation, hand off the ID. Never resubmit.

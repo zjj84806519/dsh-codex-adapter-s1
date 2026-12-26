@@ -41,3 +41,6 @@ await build({
   logLevel: 'info',
 });
 
+
+import { copyFileSync as copyMapped } from 'node:fs';
+copyMapped(new URL('../src/remote/mapped-server.mjs', import.meta.url), new URL('../lib/mapped-server.mjs', import.meta.url));

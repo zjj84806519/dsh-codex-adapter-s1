@@ -1,3 +1,6 @@
+import { codexChatId } from './codex-chat-id.mjs';
+import { resolveWakePolicy, wakeWaitResult, wakeWaitSeconds } from './codex-wake.mjs';
+import { requireNotifyReady, newDispatchId, writeLocalRoute } from './notify/receiver-binding.mjs';
 // MCP stdio server exposing the DSH worker pool to Claude Code / Codex.
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -587,7 +590,7 @@ server.registerTool('dsh_worker_config', {
 
 server.registerTool('dsh_spawn_worker', {
   title: 'Spawn DSH worker (async)',
-  description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id — use it to fan out several workers in parallel. The spawn response carries claims, not results: always fetch each job\'s final result later with dsh_worker_result. Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. The task string must be self-contained (absolute paths, acceptance criteria, constraints) — the worker sees nothing of your conversation. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd. allow_concurrent_cwd: true is read-only fan-out and requires role="reviewer" (hub mode).',
+  description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id — use it to fan out several workers in parallel. Follow wake.strategy: quiet and notify return the ID immediately without polling. For auto_finish call dsh_worker_result with wake.interval_seconds and wake.deadline_ms, repeating only at checkpoints. Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. The task string must be self-contained (absolute paths, acceptance criteria, constraints) — the worker sees nothing of your conversation. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd. allow_concurrent_cwd: true is read-only fan-out and requires role="reviewer" (hub mode).',
   inputSchema: {
     task: z.string().describe('Full task description for the worker, self-contained — the worker has no conversation context, so include absolute paths, acceptance criteria and constraints'),
     tier: tierSchema,
@@ -600,11 +603,27 @@ server.registerTool('dsh_spawn_worker', {
     idempotency_key: idempotencyKeySchema,
     role: roleSchema,
     isolation: isolationSchema,
+    wake_strategy: z.enum(['quiet','auto_finish','notify']).optional().describe('quiet: return ID. notify: receipt to originating Codex chat, no polling. auto_finish: call dsh_worker_result with wake.interval_seconds and wake.deadline_ms as wake_deadline_ms, repeat only on checkpoint.'),
+    wake_interval_seconds: z.number().int().min(30).max(120).optional(),
   },
-}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, lease_seconds, budget, idempotency_key, role, isolation }) => {
+}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, lease_seconds, budget, idempotency_key, role, isolation, wake_strategy, wake_interval_seconds }, extra) => {
   if (!sessionConfig.enabled) return dispatchDisabled();
   const workDir = resolveWorkerCwd(cwd);
   const depthLimit = depthLimitNow();
+  const mode = worker ? 'cli' : await resolveMode();
+  const wake = resolveWakePolicy({
+    explicitStrategy: wake_strategy, explicitInterval: wake_interval_seconds,
+    hubConfig: mode === 'hub' ? await hub.wakeConfig() : {},
+    localConfig: readGlobalConfig(), timeout: sessionConfig.default_timeout_seconds,
+  });
+  let route;
+  if (wake.strategy === 'notify') {
+    if (idempotency_key !== undefined) return text({ error: 'notify cannot be combined with idempotency_key' });
+    const codexThreadId = codexChatId(undefined, extra?._meta ?? extra?.requestInfo?._meta);
+    if (!codexThreadId) return text({ error: 'notify requires Codex chat metadata' });
+    const binding = requireNotifyReady({ mode, hubSupportsNotify: mode === 'hub' && await hub.supportsNotify() });
+    route = { dispatchId: newDispatchId(), receiverId: binding.receiverId, codexThreadId };
+  }
   if (idempotency_key !== undefined) {
     const prior = await findIdempotentJob(idempotency_key);
     if (prior) return text({ ...prior, duplicate: true, note: 'idempotency_key matched an existing job; no new worker was started' });
@@ -622,7 +641,7 @@ server.registerTool('dsh_spawn_worker', {
     try {
       const job = await startCliJob({ worker, task, cwd: workDir, timeoutMs: timeout * 1000, source: ORCHESTRATOR, effort, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd });
       localIdempotency.set(idempotency_key, job.id);
-      return text(jobView(job));
+      return text({ ...jobView(job), wake });
     } catch (err) {
       if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
       throw err;
@@ -630,7 +649,7 @@ server.registerTool('dsh_spawn_worker', {
   }
   const t = applyTierPolicy(tier);
   const e = effort ?? sessionConfig.default_effort;
-  const mode = await resolveMode();
+
   const gated = roleGate({ role, allow_concurrent_cwd, backend: mode });
   if (gated) return gated;
   let isolated;
@@ -655,12 +674,14 @@ server.registerTool('dsh_spawn_worker', {
     let spawned;
     let usedOurWorktree = true;
     try {
-      spawned = await hub.spawn(hubSpawnSpec({
+      const notify = route && { dispatch_id: route.dispatchId, receiver_id: route.receiverId, codex_thread_id: route.codexThreadId };
+      if (route) writeLocalRoute({ ...route, cwd: dispatchCwd, source: ORCHESTRATOR });
+      spawned = await hub.spawn({ ...(notify ? { notify } : {}), ...hubSpawnSpec({
         task, tier: t, effort: e, cwd: dispatchCwd, source: ORCHESTRATOR,
         preset: presetForTier(t), timeoutSeconds: timeout,
         binding: bindingForTier(t), origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd, leaseSeconds: lease_seconds,
         budget, idempotencyKey: idempotency_key, role, worktree: isolated.worktree,
-      }));
+      }) });
       // A duplicate answered from the idempotency key is not using the
       // worktree this call just created; remove it instead of leaking a branch.
       usedOurWorktree = isolated.worktree === undefined
@@ -675,14 +696,14 @@ server.registerTool('dsh_spawn_worker', {
       return text(dispatchFailure(err, { idempotencyKey: idempotency_key }));
     }
     attachOrigin(spawned, spawned.id);
-    return text({ ...spawned, ...(usedOurWorktree && isolated.worktree !== undefined ? { worktree: isolated.worktree } : {}) });
+    return text({ ...spawned, wake, ...(route ? { notify: { dispatch_id: route.dispatchId, receiver_id: route.receiverId, delivered_to_chat: route.codexThreadId } } : {}), ...(usedOurWorktree && isolated.worktree !== undefined ? { worktree: isolated.worktree } : {}) });
   }
   const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'standalone', cwd: dispatchCwd, source: ORCHESTRATOR, depthLimit });
   if (!origin.ok) { dropWorktree(); return originRefusal(origin); }
   try {
     const job = await startJob({ task, tier: t, effort: e, cwd: dispatchCwd, timeoutMs: timeout * 1000, source: ORCHESTRATOR, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd, budget, ...bindingForTier(t) });
     localIdempotency.set(idempotency_key, job.id);
-    return text({ ...jobView(job), ...(isolated.worktree === undefined ? {} : { worktree: isolated.worktree }) });
+    return text({ ...jobView(job), wake, ...(isolated.worktree === undefined ? {} : { worktree: isolated.worktree }) });
   } catch (err) {
     if (err instanceof CwdLockError) { dropWorktree(); return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }); }
     dropWorktree();
@@ -746,18 +767,28 @@ server.registerTool('dsh_worker_status', {
 
 server.registerTool('dsh_worker_result', {
   title: 'DSH worker result',
-  description: 'Fetch the final result of a worker job, optionally waiting up to wait_seconds. Always call this for spawned jobs: the dsh_spawn_worker response returns only the job id and status claims, never the result. If a result seems missing or stale (for example after a hub restart orphaned the job), verify against the working tree and dsh_worker_status instead of trusting the summary.',
+  description: 'Fetch the final result of a worker job, optionally waiting up to wait_seconds. Use for manual checks or auto_finish checkpoints: the dsh_spawn_worker response returns only the job id and status claims, never the result. If a result seems missing or stale (for example after a hub restart orphaned the job), verify against the working tree and dsh_worker_status instead of trusting the summary.',
   inputSchema: {
     job_id: z.string(),
+    wake_deadline_ms: z.number().int().positive().optional(),
     wait_seconds: z.number().int().min(0).max(7200).default(0).describe('0 = return current state immediately'),
   },
-}, async ({ job_id, wait_seconds }, extra) => {
+}, async ({ job_id, wait_seconds, wake_deadline_ms }, extra) => {
+  const startedAt = Date.now();
+  const interval = wait_seconds;
+  if (wake_deadline_ms !== undefined) wait_seconds = wakeWaitSeconds(interval, wake_deadline_ms, startedAt);
+  const finish = view => text(wake_deadline_ms === undefined ? view : wakeWaitResult(view, {
+    jobId: job_id, interval, seconds: wait_seconds, startedAt, deadline: wake_deadline_ms, now: Date.now(),
+  }));
+  const signal = wake_deadline_ms === undefined ? extra?.signal : AbortSignal.any([
+    ...(extra?.signal ? [extra.signal] : []), AbortSignal.timeout(wait_seconds * 1000 + 2000),
+  ]);
   if (job_id.startsWith('hub-')) {
-    if (!(await hubAvailable())) return text({ error: 'hub not reachable' });
+    if (!(await hubAvailable())) return finish({ error: 'hub not reachable' });
     let view;
     if (wait_seconds > 0) {
-      const waited = await waitAbortable(hub.get(job_id, wait_seconds), extra?.signal);
-      if (waited.kind === 'aborted') return text({ job_id, detached: true, note: 'the caller cancelled the wait; the job is unchanged — poll again with dsh_worker_result' });
+      const waited = await waitAbortable(hub.get(job_id, wait_seconds, signal).catch(e => ({ error: e.message })), extra?.signal);
+      if (waited.kind === 'aborted') return finish({ job_id, detached: true, note: 'the caller cancelled the wait; the job is unchanged — poll again with dsh_worker_result' });
       view = waited.value;
     } else {
       view = await hub.get(job_id, 0).catch((e) => ({ error: e.message }));
@@ -766,16 +797,16 @@ server.registerTool('dsh_worker_result', {
       attachOrigin(view, view.id);
       if (hubViewTerminal(view)) releaseCwdLockByJobId(job_id);
     }
-    return text(view);
+    return finish(view);
   }
-  if (!getJob(job_id)) return text({ error: `no such job: ${job_id}` });
+  if (!getJob(job_id)) return finish({ error: `no such job: ${job_id}` });
   if (wait_seconds > 0) {
     const waited = await waitAbortable(waitJob(job_id, wait_seconds * 1000), extra?.signal);
-    if (waited.kind === 'aborted') return text({ job_id, detached: true, note: 'the caller cancelled the wait; the job is unchanged — poll again with dsh_worker_result' });
-    return text(jobView(waited.value, { withResult: true }));
+    if (waited.kind === 'aborted') return finish({ job_id, detached: true, note: 'the caller cancelled the wait; the job is unchanged — poll again with dsh_worker_result' });
+    return finish(jobView(waited.value, { withResult: true }));
   }
   const job = await waitJob(job_id, 1);
-  return text(jobView(job, { withResult: true }));
+  return finish(jobView(job, { withResult: true }));
 });
 
 

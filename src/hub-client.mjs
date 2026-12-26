@@ -95,6 +95,8 @@ export const hub = {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(spec),
   }).then((b) => b.job),
+  wakeConfig: () => call('/config', { signal: AbortSignal.timeout(2000) }).then(b => b.config ?? {}).catch(() => ({})),
+  supportsNotify: () => call('/ping', { signal: AbortSignal.timeout(2000) }).then(b => b.notify_queue === true).catch(() => false),
   list: () => call('/jobs').then((b) => b.jobs),
   // The LLM routes the HOST has configured. Only the hub can answer this: the
   // MCP server is a separate process with no ctx.llm. Returns [] rather than
@@ -106,12 +108,12 @@ export const hub = {
   })).catch(() => ({ providers: null, bindings: null, unavailable: true })),
   // `waitSeconds = 0` keeps the plain "read it now" semantics; anything longer
   // is served by repeated short waits until the job settles or the budget ends.
-  get: async (id, waitSeconds = 0) => {
+  get: async (id, waitSeconds = 0, signal) => {
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
       const remaining = Math.ceil((deadline - Date.now()) / 1000);
       const slice = waitSeconds <= 0 ? 0 : Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
-      const body = await call(`/jobs/${safeId(id)}?wait=${slice}`);
+      const body = await call(`/jobs/${safeId(id)}?wait=${slice}`, { signal });
       const job = body.job;
       // A foreign shard snapshot is immutable from this process; waiting again
       // would busy-loop until the whole budget expired.

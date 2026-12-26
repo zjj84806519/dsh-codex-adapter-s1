@@ -210,6 +210,8 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // tool path that awaits forever must not hold a workspace indefinitely.
   stall_timeout_seconds: 600,
   // Keep a settled hub agent warm this long for dsh_worker_continue.
+  codex_wake_strategy: 'quiet',
+  codex_wake_interval_seconds: 120,
   idle_release_seconds: 300,
   hub_url: 'http://127.0.0.1:3080',
   // auto = orchestrator picks the tier; flash-only / pro-only clamp every
@@ -318,6 +320,16 @@ export function applyGlobalConfigPatch(current, patch) {
   };
   for (const [k, v] of Object.entries(patch ?? {})) {
     if (v === undefined || !Object.hasOwn(GLOBAL_CONFIG_DEFAULTS, k)) continue;
+    if (k === 'codex_wake_strategy' && v !== 'auto_finish' && v !== 'quiet' && v !== 'notify') {
+      const error = new Error('codex_wake_strategy must be auto_finish, quiet or notify');
+      error.status = 400;
+      throw error;
+    }
+    if (k === 'codex_wake_interval_seconds' && (!Number.isInteger(v) || v < 30 || v > 120)) {
+      const error = new Error('codex_wake_interval_seconds must be an integer in 30..120');
+      error.status = 400;
+      throw error;
+    }
     if (k === 'project_mode' || k === 'project_name' || k === 'project_path') {
       next[k] = projectSetting(k, v);
       continue;
