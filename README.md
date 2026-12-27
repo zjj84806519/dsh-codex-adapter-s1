@@ -1,3 +1,5 @@
+> **Windows + S1 双端部署** · [一条命令安装、验收及回滚](docs/dual-deploy.md) · 使用本仓库 dual-v0.2.38-1，包含 Windows Queue、S1 接收器及三种派发模式。
+>
 > **S1 fork · v0.2.38** · [部署与回滚 / Deployment](docs/s1-notify.md) · [Upstream](https://github.com/zx-yk/dsh-codex-adapter)
 > Use this checkout or its tarball for quiet / auto_finish / notify. The upstream npm package does not include this extension.
 

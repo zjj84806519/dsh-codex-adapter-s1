@@ -1,5 +1,5 @@
 """Deploy the checked-out dual-host release. Requires Python 3.11+ on Windows."""
-import argparse, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time, tomllib
+import io, argparse, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time, tomllib
 import urllib.request, uuid
 from pathlib import Path
 from bridge import port
@@ -68,7 +68,14 @@ def package(path):
             if name.split('/')[0] in allow:
                 p=root/name
                 check(p.is_file() and not p.is_symlink(),'Missing or unsafe release file: '+name)
-                t.add(p,'package/'+name,recursive=False)
+                data=p.read_bytes()
+                info=tarfile.TarInfo('package/'+name)
+                info.size=len(data)
+                info.mode=0o755 if name.endswith('.sh') else 0o644
+                t.addfile(info,io.BytesIO(data))
+    with tarfile.open(path,'r:gz') as t:
+        for item in t:
+            check(t.extractfile(item).read()==(root/item.name[8:]).read_bytes(),'Package integrity check failed')
 
 def stage(dest, thread, node):
     shutil.copytree(root/'deploy/windows',dest,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
